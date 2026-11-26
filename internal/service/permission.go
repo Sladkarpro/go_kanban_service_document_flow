@@ -197,6 +197,7 @@ func checkContextRole(userID, ownerID int64, memberRole pgtype.Text, projectDele
 // ColumnAccess — разрешённый контекст колонки: всё, что нужно созданию карточки.
 type ColumnAccess struct {
 	ProjectID       int64
+	OwnerID         int64
 	BoardID         int64
 	BoardTitle      string
 	ColumnTitle     string
@@ -219,6 +220,7 @@ func (s *PermissionService) RequireColumnRole(ctx context.Context, columnID int6
 	}
 	return ColumnAccess{
 		ProjectID:       row.KanbanProjectID,
+		OwnerID:         row.OwnerID,
 		BoardID:         row.BoardID,
 		BoardTitle:      row.BoardTitle,
 		ColumnTitle:     row.ColumnTitle,

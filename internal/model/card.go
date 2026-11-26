@@ -30,6 +30,8 @@ type Card struct {
 
 	AssigneeIDs []int64 `json:"assignee_ids,omitempty"`
 	LabelIDs    []int64 `json:"label_ids,omitempty"`
+
+	TelegramRequestKey string `json:"-"`
 }
 
 // CardPosition — место карточки в колонке. Отдельный тип, потому что для порядка

@@ -2,10 +2,12 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -42,7 +44,7 @@ type CardRepositoryInterface interface {
 	SetCardArchived(ctx context.Context, id int64, archived bool, at *time.Time, byID *int64) (string, error)
 	DeleteCard(ctx context.Context, id int64) error
 	// SetCardCompleted пишет только поля выполнения и отдаёт новый updated_at.
-	SetCardCompleted(ctx context.Context, id int64, at *time.Time, byID *int64) (time.Time, error)
+	SetCardCompleted(ctx context.Context, id int64, at *time.Time, byID *int64, onlyOpen bool) (time.Time, error)
 	// ColumnPrependTarget — колонка, куда карточка встаёт наверх, и позиция для неё.
 	ColumnPrependTarget(ctx context.Context, columnID int64) (*PrependTarget, error)
 	// DuplicateCard копирует карточку с подзадачами одним запросом, отдаёт копию и её подзадачи.
@@ -676,7 +678,45 @@ func (r *CardRepository) GetLabelIDsByCardIDs(ctx context.Context, cardIDs []int
 	return result, nil
 }
 
+var ErrTelegramCardNotInserted = errors.New("Telegram card was not inserted")
+
 func (r *CardRepository) CreateCard(ctx context.Context, columnID int64, c *model.Card) (*model.Card, error) {
+	if c.TelegramRequestKey != "" {
+		err := pgx.BeginFunc(ctx, r.Db, func(tx pgx.Tx) error {
+			var assigneeID int64
+			if len(c.AssigneeIDs) > 0 {
+				assigneeID = c.AssigneeIDs[0]
+			}
+			err := tx.QueryRow(ctx, `
+				INSERT INTO kanban_card (title, position, column_id, created_by_id, telegram_request_key, description, due_date, priority)
+				SELECT $1, $2, col.id, $4, $5, $7, $8, $9
+				FROM kanban_column col JOIN kanban_board b ON b.id = col.board_id
+				JOIN kanban_project p ON p.id = b.kanban_project_id
+				WHERE col.id = $3 AND col.deleted_at IS NULL AND b.deleted_at IS NULL
+				  AND b.archived_at IS NULL AND p.deleted_at IS NULL
+				  AND ($6::bigint = 0 OR EXISTS (
+					SELECT 1 FROM users u WHERE u.id = $6 AND u.deleted_at IS NULL
+					  AND (p.owner_id = u.id OR EXISTS (
+						SELECT 1 FROM kanban_project_user m WHERE m.kanban_project_id = p.id AND m.user_id = u.id
+					  ))
+				  ))
+				ON CONFLICT (telegram_request_key) DO NOTHING
+				RETURNING id, created_at, updated_at`, c.Title, c.Position, columnID, c.CreatedByID, c.TelegramRequestKey, assigneeID,
+				c.Description, c.DueDate, c.Priority).
+				Scan(&c.ID, &c.CreatedAt, &c.UpdatedAt)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrTelegramCardNotInserted
+			}
+			if err != nil || assigneeID == 0 {
+				return err
+			}
+			return dbgen.New(tx).AddCardAssignee(ctx, dbgen.AddCardAssigneeParams{CardID: c.ID, UserID: assigneeID})
+		})
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
+	}
 	queries := dbgen.New(r.Db)
 
 	params := dbgen.CreateCardParams{
@@ -800,7 +840,20 @@ func (r *CardRepository) DeleteCard(ctx context.Context, id int64) error {
 	return nil
 }
 
-func (r *CardRepository) SetCardCompleted(ctx context.Context, id int64, at *time.Time, byID *int64) (time.Time, error) {
+var ErrCompletionSkipped = errors.New("card completion skipped")
+
+func (r *CardRepository) SetCardCompleted(ctx context.Context, id int64, at *time.Time, byID *int64, onlyOpen bool) (time.Time, error) {
+	if onlyOpen {
+		var updatedAt time.Time
+		err := r.Db.QueryRow(ctx, `
+			UPDATE kanban_card SET completed_at = $2, completed_by_id = $3, updated_at = CURRENT_TIMESTAMP
+			WHERE id = $1 AND parent_id IS NULL AND deleted_at IS NULL AND NOT is_archived AND completed_at IS NULL
+			RETURNING updated_at`, id, at, byID).Scan(&updatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = ErrCompletionSkipped
+		}
+		return updatedAt, err
+	}
 	params := dbgen.SetCardCompletedParams{ID: id}
 	if at != nil {
 		params.CompletedAt = pgtype.Timestamptz{Time: *at, Valid: true}

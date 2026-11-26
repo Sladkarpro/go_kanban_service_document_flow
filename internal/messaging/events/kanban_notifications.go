@@ -102,6 +102,7 @@ type KanbanNotificationEvent struct {
 const (
 	RoutingKanbanNotificationCardCreated        = "kanban.notification.card_created"
 	RoutingKanbanNotificationTaskAssigned       = "kanban.notification.task_assigned"
+	RoutingKanbanNotificationTaskSelfAssigned   = "kanban.notification.task_self_assigned"
 	RoutingKanbanNotificationTaskMoved          = "kanban.notification.task_moved"
 	RoutingKanbanNotificationTaskCompleted      = "kanban.notification.task_completed"
 	RoutingKanbanNotificationCommentAdded       = "kanban.notification.comment_added"

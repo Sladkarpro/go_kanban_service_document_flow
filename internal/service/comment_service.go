@@ -182,6 +182,14 @@ func (s *CommentService) PublishCommentChanged(ctx context.Context, cardID, comm
 }
 
 func (s *CommentService) CreateComment(ctx context.Context, cardID int64, req dto.CreateCommentRequest) (*model.Comment, error) {
+	return s.createComment(ctx, cardID, req, "")
+}
+
+func (s *CommentService) CreateTelegramComment(ctx context.Context, cardID int64, body, requestKey string) (*model.Comment, error) {
+	return s.createComment(ctx, cardID, dto.CreateCommentRequest{Body: body}, requestKey)
+}
+
+func (s *CommentService) createComment(ctx context.Context, cardID int64, req dto.CreateCommentRequest, requestKey string) (*model.Comment, error) {
 	acc, err := s.permSvc.RequireRootCardRole(ctx, cardID, RoleViewer)
 	if err != nil {
 		return nil, err
@@ -208,10 +216,11 @@ func (s *CommentService) CreateComment(ctx context.Context, cardID int64, req dt
 	}
 
 	c := &model.Comment{
-		Body:        body,
-		CardID:      cardID,
-		AuthorID:    user.ID,
-		Attachments: []model.CommentAttachment{},
+		Body:               body,
+		CardID:             cardID,
+		AuthorID:           user.ID,
+		Attachments:        []model.CommentAttachment{},
+		TelegramRequestKey: requestKey,
 	}
 	created, err := s.repo.CreateComment(ctx, cardID, c)
 	if err != nil {

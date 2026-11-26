@@ -116,12 +116,14 @@ func (s *CardService) CreateCard(ctx context.Context, req dto.CreateCardRequest)
 	if req.ParentID != nil {
 		return s.createChildCard(ctx, req)
 	}
-	return s.createRootCard(ctx, req)
+	return s.createRootCard(ctx, req, "", 0)
 }
 
-// createdCardResponse — ответ на создание и копию. Метки, исполнители и
-// комментарии у новой карточки пусты по-настоящему, поэтому пустые списки
-// MapCardResponse здесь правдивы, и перечитывать карточку незачем.
+func (s *CardService) CreateTelegramCard(ctx context.Context, req dto.CreateCardRequest, assigneeID int64, key string) (*dto.CardResponse, error) {
+	return s.createRootCard(ctx, req, key, assigneeID)
+}
+
+// createdCardResponse добавляет контекст колонки к ответу без перечитывания карточки.
 func createdCardResponse(c *model.Card, boardID int64, columnTitle string) *dto.CardResponse {
 	resp := dto.MapCardResponse(c)
 	resp.BoardID = boardID
@@ -189,7 +191,7 @@ func (s *CardService) createChildCard(ctx context.Context, req dto.CreateCardReq
 // и цвет; исполнитель и метки добавляются потом. Запросы: контекст колонки с
 // правами и позицией, лимит доски, INSERT, история; в фоне — админы для
 // уведомления. Ответ и realtime собираются из того, что вернул INSERT.
-func (s *CardService) createRootCard(ctx context.Context, req dto.CreateCardRequest) (*dto.CardResponse, error) {
+func (s *CardService) createRootCard(ctx context.Context, req dto.CreateCardRequest, telegramKey string, assigneeID int64) (*dto.CardResponse, error) {
 	columnID := *req.ColumnID
 	acc, err := s.permSvc.RequireColumnRole(ctx, columnID, RoleEditor)
 	if err != nil {
@@ -204,14 +206,25 @@ func (s *CardService) createRootCard(ctx context.Context, req dto.CreateCardRequ
 		return nil, apperr.New(apperr.CodeBoardCardLimitReached, "maximum number of cards (300) on board reached")
 	}
 
+	var assignee *model.User
+	if assigneeID > 0 {
+		assignee, err = s.projectAssignee(ctx, acc.ProjectID, acc.OwnerID, assigneeID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	c := &model.Card{
-		Title:       req.Title,
-		ColumnID:    columnID,
-		Description: req.Description,
-		DueDate:     normalizeTimePtr(req.DueDate),
-		Priority:    req.Priority,
-		BorderColor: req.BorderColor,
-		CreatedByID: currentUserID(ctx),
+		Title:              req.Title,
+		ColumnID:           columnID,
+		TelegramRequestKey: telegramKey,
+		Description:        req.Description,
+		DueDate:            normalizeTimePtr(req.DueDate),
+		Priority:           req.Priority,
+		BorderColor:        req.BorderColor,
+		CreatedByID:        currentUserID(ctx),
+	}
+	if assignee != nil {
+		c.AssigneeIDs = []int64{assignee.ID}
 	}
 	if req.Position != nil {
 		c.Position = *req.Position
@@ -237,6 +250,9 @@ func (s *CardService) createRootCard(ctx context.Context, req dto.CreateCardRequ
 	})
 	if s.realtimePublisher != nil {
 		event := s.realtimePublisher.BuildCreatedCard(created, &model.Column{ID: columnID, BoardID: acc.BoardID})
+		if assignee != nil {
+			event["assignees"] = []map[string]any{formatRealtimeAssignee(s.cfg, *assignee)}
+		}
 		s.realtimePublisher.TryPublish(ctx, func(ctx context.Context) error {
 			return s.realtimePublisher.PublishCardCreated(ctx, acc.BoardID, event, realtimeSenderID(ctx))
 		})
@@ -244,11 +260,21 @@ func (s *CardService) createRootCard(ctx context.Context, req dto.CreateCardRequ
 	if s.notificationSvc != nil {
 		actorID := derefInt64(currentUserID(ctx))
 		runDetached(ctx, notifyTimeout, "failed to notify kanban card created", func(ctx context.Context) error {
+			if assignee != nil {
+				s.notificationSvc.NotifyTaskAssigned(ctx, acc.ProjectID, acc.BoardID, acc.BoardTitle, created.ID, actorID, assignee.ID, created.Title, false)
+			}
 			s.notificationSvc.NotifyCardCreated(ctx, acc.ProjectID, acc.BoardID, acc.BoardTitle, created.ID, actorID, created.Title)
 			return nil
 		})
 	}
-	return createdCardResponse(created, acc.BoardID, acc.ColumnTitle), nil
+	response := createdCardResponse(created, acc.BoardID, acc.ColumnTitle)
+	if assignee != nil {
+		response.Assignees = []*dto.CardAssigneeResponse{{
+			ID: assignee.ID, Name: dto.UserDisplayName(*assignee),
+			AvatarUrl: dto.UserAvatarURL(s.cfg, assignee.AvatarName, dto.AvatarSizeThumbnail),
+		}}
+	}
+	return response, nil
 }
 
 func (s *CardService) GetCardDetail(ctx context.Context, id int64) (*dto.CardResponse, error) {
@@ -858,9 +884,21 @@ func (s *CardService) DeleteCard(ctx context.Context, id int64) error {
 
 const maxCardAssignees = 8
 
-// UpdateAssignees заменяет состав исполнителей и отдаёт новый список.
-// У задачи не больше maxCardAssignees, у подзадачи по-прежнему не больше одного.
-// «На вас назначена» уходит только тем, кого в составе ещё не было.
+func (s *CardService) projectAssignee(ctx context.Context, projectID, ownerID, userID int64) (*model.User, error) {
+	u, isMember, err := s.userRepo.GetProjectAssignee(ctx, projectID, userID)
+	if errors.Is(err, apperr.ErrNotFound) {
+		return nil, apperr.New(apperr.CodeUserNotFound, "user not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !isMember && u.ID != ownerID {
+		return nil, apperr.New(apperr.CodeUserNotProjectMember, "user is not project member")
+	}
+	return u, nil
+}
+
+// UpdateAssignees заменяет исполнителей и уведомляет только вновь назначенных.
 func (s *CardService) UpdateAssignees(ctx context.Context, id int64, userIDs []int64) ([]*dto.CardAssigneeResponse, error) {
 	userIDs = positiveUniqueUserIDs(userIDs)
 
@@ -877,15 +915,9 @@ func (s *CardService) UpdateAssignees(ctx context.Context, id int64, userIDs []i
 
 	users := make([]model.User, 0, len(userIDs))
 	for _, uid := range userIDs {
-		u, isMember, err := s.userRepo.GetProjectAssignee(ctx, acc.ProjectID, uid)
-		if errors.Is(err, apperr.ErrNotFound) {
-			return nil, apperr.New(apperr.CodeUserNotFound, "user not found")
-		}
+		u, err := s.projectAssignee(ctx, acc.ProjectID, acc.OwnerID, uid)
 		if err != nil {
 			return nil, err
-		}
-		if !isMember && u.ID != acc.OwnerID {
-			return nil, apperr.New(apperr.CodeUserNotProjectMember, "user is not project member")
 		}
 		users = append(users, *u)
 	}
@@ -1114,11 +1146,28 @@ func (s *CardService) ArchiveCard(ctx context.Context, id int64) (bool, error) {
 // флаг выполнения и колонку «Готово» приносит контекст с правами, поэтому
 // карточку, колонку и доску отдельно не читаем, а ссылки истории собираем сами.
 func (s *CardService) CompleteCard(ctx context.Context, id int64) (*dto.CardCompletionResponse, error) {
+	return s.completeCard(ctx, id, false)
+}
+
+func (s *CardService) CompleteTelegramCard(ctx context.Context, id int64) error {
+	_, err := s.completeCard(ctx, id, true)
+	return err
+}
+
+func (s *CardService) completeCard(ctx context.Context, id int64, onlyOpen bool) (*dto.CardCompletionResponse, error) {
 	acc, err := s.permSvc.RequireCardRole(ctx, id, RoleEditor)
 	if err != nil {
 		return nil, err
 	}
 
+	if onlyOpen {
+		if acc.ParentID != nil || acc.IsArchived {
+			return nil, apperr.ErrForbidden
+		}
+		if acc.CompletedAt != nil {
+			return nil, nil
+		}
+	}
 	completing := acc.CompletedAt == nil
 	action := "card.reopened"
 	var completedAt *time.Time
@@ -1130,7 +1179,10 @@ func (s *CardService) CompleteCard(ctx context.Context, id int64) (*dto.CardComp
 		completedByID = currentUserID(ctx)
 	}
 
-	updatedAt, err := s.repo.SetCardCompleted(ctx, id, completedAt, completedByID)
+	updatedAt, err := s.repo.SetCardCompleted(ctx, id, completedAt, completedByID, onlyOpen)
+	if onlyOpen && errors.Is(err, repository.ErrCompletionSkipped) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, withNotFoundCode(err, apperr.CodeCardNotFound)
 	}

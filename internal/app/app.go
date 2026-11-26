@@ -172,6 +172,12 @@ func NewApp(cfg *config.Config, db *pgxpool.Pool) (*App, error) {
 	}
 
 	r := setupRouter(h, authMw)
+	if secret := os.Getenv("TELEGRAM_KANBAN_SECRET"); secret != "" {
+		if len(secret) < 32 {
+			return nil, fmt.Errorf("TELEGRAM_KANBAN_SECRET must be at least 32 bytes")
+		}
+		registerTelegramCards(r, db, permSvc, cardSvc, commentSvc, secret)
+	}
 
 	return &App{
 		router:           r,

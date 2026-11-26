@@ -186,7 +186,7 @@ func (s *KanbanNotificationService) NotifyTaskAssigned(
 	title string,
 	isSubtask bool,
 ) {
-	if s.publisher == nil || assigneeID == 0 || assigneeID == actorID {
+	if s.publisher == nil || assigneeID == 0 {
 		return
 	}
 
@@ -216,7 +216,11 @@ func (s *KanbanNotificationService) NotifyTaskAssigned(
 		notifTitle = fmt.Sprintf("Вам назначена подзадача: %s", title)
 	}
 
-	s.publish(events.RoutingKanbanNotificationTaskAssigned, evt,
+	route := events.RoutingKanbanNotificationTaskAssigned
+	if assigneeID == actorID {
+		route = events.RoutingKanbanNotificationTaskSelfAssigned
+	}
+	s.publish(route, evt,
 		notifTitle, "Назначена задача", link)
 }
 

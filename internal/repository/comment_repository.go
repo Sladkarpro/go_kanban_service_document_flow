@@ -2,7 +2,9 @@ package repository
 
 import (
 	"context"
+	"errors"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go_kanban_service/internal/model"
@@ -72,7 +74,19 @@ func (r *CommentRepository) GetCountsByCardIDs(ctx context.Context, cardIDs []in
 	return result, nil
 }
 
+var ErrTelegramCommentExists = errors.New("Telegram reply already saved")
+
 func (r *CommentRepository) CreateComment(ctx context.Context, cardID int64, c *model.Comment) (*model.Comment, error) {
+	if c.TelegramRequestKey != "" {
+		err := r.Db.QueryRow(ctx, `
+			INSERT INTO kanban_card_comment (body, card_id, author_id, telegram_request_key)
+			VALUES ($1, $2, $3, $4) ON CONFLICT (telegram_request_key) DO NOTHING
+			RETURNING id, created_at`, c.Body, cardID, c.AuthorID, c.TelegramRequestKey).Scan(&c.ID, &c.CreatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrTelegramCommentExists
+		}
+		return c, NormalizeError(err)
+	}
 	queries := dbgen.New(r.Db)
 
 	params := dbgen.CreateCommentParams{
